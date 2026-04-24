@@ -1,0 +1,17 @@
+# API keys
+.env
+*_key.txt
+
+# Scraped output (can be large)
+scraping_agent/output/
+market_agent/output/
+metrics_agent/output/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+
+# Jupyter
+.ipynb_checkpoints/
