@@ -17,11 +17,14 @@ import os
 import re
 import json
 import argparse
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent.parent / "scraping_agent" / ".env")
-import anthropic
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from llm_client import LLMClient
 
 # ─────────────────────────────────────────────
 # Paths to scraped output
@@ -255,15 +258,20 @@ Rules:
 """
 
 
-def calculate_metrics(company_name: str, currency: str = "GBP") -> dict:
-    api_key = os.getenv("ANTHROPIC_API_KEY")
-    if not api_key:
-        raise SystemExit("ANTHROPIC_API_KEY not set.")
+def calculate_metrics(company_name: str, currency: str = "GBP", provider: str = "claude") -> dict:
+    if provider == "gemini":
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise SystemExit("GEMINI_API_KEY not set in .env")
+    else:
+        api_key = os.getenv("ANTHROPIC_API_KEY")
+        if not api_key:
+            raise SystemExit("ANTHROPIC_API_KEY not set.")
 
-    client = anthropic.Anthropic(api_key=api_key)
+    client = LLMClient(provider=provider, api_key=api_key)
 
     print(f"\n{'=' * 60}")
-    print(f"  Metrics Agent: {company_name}")
+    print(f"  Metrics Agent: {company_name}  [{provider} / {client.model}]")
     print(f"{'=' * 60}\n")
 
     # Step 1: Load passages from disk
@@ -309,25 +317,20 @@ def calculate_metrics(company_name: str, currency: str = "GBP") -> dict:
     )
 
     # Step 3: Single LLM call with structured output
-    print("  Sending to Claude for synthesis...\n")
-    response = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=2048,
+    print(f"  Sending to {provider} for synthesis...\n")
+    response = client.single_call(
         system=SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": user_message}],
         tools=[METRICS_TOOL],
         tool_choice={"type": "any"},
-        messages=[{"role": "user", "content": user_message}],
+        max_tokens=2048,
     )
 
-    metrics = {}
-    for block in response.content:
-        if block.type == "tool_use":
-            metrics = block.input
-            break
+    metrics = response.tool_calls[0].input if response.tool_calls else {}
 
     input_tokens  = response.usage.input_tokens
     output_tokens = response.usage.output_tokens
-    cost = round(input_tokens / 1_000_000 * 3.0 + output_tokens / 1_000_000 * 15.0, 4)
+    cost = client.cost_usd(input_tokens, output_tokens)
 
     # Step 4: Print results
     _print_results(company_name, metrics, input_tokens, output_tokens, cost)
@@ -339,6 +342,8 @@ def calculate_metrics(company_name: str, currency: str = "GBP") -> dict:
 
     output = {
         "company": company_name,
+        "provider": provider,
+        "model": client.model,
         "metrics": metrics,
         "token_usage": {
             "input_tokens": input_tokens,
@@ -346,8 +351,10 @@ def calculate_metrics(company_name: str, currency: str = "GBP") -> dict:
             "estimated_cost_usd": cost,
         },
     }
-    (out_dir / f"{safe}_metrics.json").write_text(json.dumps(output, indent=2))
-    print(f"\n  Saved to metrics_agent/output/{safe}_metrics.json\n")
+    suffix = f"_{provider}" if provider != "claude" else ""
+    out_path = out_dir / f"{safe}_metrics{suffix}.json"
+    out_path.write_text(json.dumps(output, indent=2))
+    print(f"\n  Saved to metrics_agent/output/{out_path.name}\n")
 
     return output
 
@@ -407,6 +414,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--company", required=True, help='Company name. E.g. "Tesco PLC"')
     parser.add_argument("--currency", default="GBP", help="Currency symbol (default: GBP)")
+    parser.add_argument(
+        "--provider",
+        default="claude",
+        choices=["claude", "gemini"],
+        help="LLM provider: 'claude' (default) or 'gemini' (free tier)",
+    )
     args = parser.parse_args()
 
-    calculate_metrics(args.company, args.currency)
+    calculate_metrics(args.company, args.currency, args.provider)

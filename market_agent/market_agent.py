@@ -19,7 +19,8 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent.parent / "scraping_agent" / ".env")
 
-import anthropic
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from llm_client import LLMClient
 from market_tools import (
     search_industry_reports,
     fetch_competitor_annual_report,
@@ -85,37 +86,39 @@ CLASSIFIER_TOOL = {
 }
 
 
-def classify_industry(company_name: str, country: str, ticker: str = None) -> dict:
+def classify_industry(company_name: str, country: str, ticker: str = None, provider: str = "claude") -> dict:
     """
     Single structured LLM call to derive market research parameters.
-    Uses Claude's training knowledge — no web access needed.
+    Uses the model's training knowledge — no web access needed.
     """
-    client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    if provider == "gemini":
+        api_key = os.getenv("GEMINI_API_KEY")
+    else:
+        api_key = os.getenv("ANTHROPIC_API_KEY")
+
+    client = LLMClient(provider=provider, api_key=api_key)
 
     context = f"Company: {company_name}\nCountry: {country}"
     if ticker:
         context += f"\nTicker: {ticker}"
 
-    response = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=1024,
+    response = client.single_call(
+        system="You are a market research analyst. Classify the industry and define research parameters.",
+        messages=[{
+            "role": "user",
+            "content": (
+                f"{context}\n\n"
+                "Using your knowledge, classify the industry this company operates in "
+                "and define the market research parameters needed to understand its market."
+            ),
+        }],
         tools=[CLASSIFIER_TOOL],
         tool_choice={"type": "any"},
-        messages=[
-            {
-                "role": "user",
-                "content": (
-                    f"{context}\n\n"
-                    "Using your knowledge, classify the industry this company operates in "
-                    "and define the market research parameters needed to understand its market."
-                ),
-            }
-        ],
+        max_tokens=1024,
     )
 
-    for block in response.content:
-        if block.type == "tool_use":
-            return block.input
+    if response.tool_calls:
+        return response.tool_calls[0].input
 
     return {}
 
@@ -308,20 +311,25 @@ def dispatch(tool_name: str, tool_input: dict, company_name: str, classification
 # Main agent loop
 # ─────────────────────────────────────────────
 
-def run_agent(company_name: str, country: str = "us", ticker: str = None) -> dict:
-    api_key = os.getenv("ANTHROPIC_API_KEY")
-    if not api_key:
-        sys.exit("Error: ANTHROPIC_API_KEY not set.")
+def run_agent(company_name: str, country: str = "us", ticker: str = None, provider: str = "claude") -> dict:
+    if provider == "gemini":
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            sys.exit("Error: GEMINI_API_KEY not set in .env")
+    else:
+        api_key = os.getenv("ANTHROPIC_API_KEY")
+        if not api_key:
+            sys.exit("Error: ANTHROPIC_API_KEY not set.")
 
-    client = anthropic.Anthropic(api_key=api_key)
+    client = LLMClient(provider=provider, api_key=api_key)
 
     # ── Phase 1: Classify industry ───────────────────────────────────────────
     print(f"\n{'=' * 60}")
-    print(f"  Market Intelligence Agent: {company_name}")
+    print(f"  Market Intelligence Agent: {company_name}  [{provider} / {client.model}]")
     print(f"  Phase 1: Classifying industry...")
     print(f"{'=' * 60}\n")
 
-    classification = classify_industry(company_name, country, ticker)
+    classification = classify_industry(company_name, country, ticker, provider)
     classification["country"] = country
 
     print(f"  Industry   : {classification.get('industry_label', 'unknown')}")
@@ -345,38 +353,20 @@ def run_agent(company_name: str, country: str = "us", ticker: str = None) -> dic
         f"Work through the research checklist now."
     )
 
-    messages = [{"role": "user", "content": initial_message}]
-
-    total_input_tokens = 0
-    total_output_tokens = 0
     tool_call_count = 0
+    session = client.start_loop(SYSTEM_PROMPT, initial_message, TOOLS, max_tokens=1024)
 
     while True:
-        response = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=1024,
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
-            messages=messages,
-        )
+        response = session.next_turn()
 
-        total_input_tokens += response.usage.input_tokens
-        total_output_tokens += response.usage.output_tokens
+        if response.text and response.text.strip():
+            print(f"[Agent] {response.text.strip()}\n")
 
-        tool_uses = []
-        for block in response.content:
-            if block.type == "text" and block.text.strip():
-                print(f"[Agent] {block.text.strip()}\n")
-            elif block.type == "tool_use":
-                tool_uses.append(block)
-
-        if response.stop_reason == "end_turn" or not tool_uses:
+        if response.stop_reason == "end_turn" or not response.tool_calls:
             break
 
-        messages.append({"role": "assistant", "content": response.content})
-
         tool_results = []
-        for tc in tool_uses:
+        for tc in response.tool_calls:
             tool_call_count += 1
             print(f"[Tool {tool_call_count}] {tc.name} ← {json.dumps(tc.input)}")
 
@@ -385,13 +375,9 @@ def run_agent(company_name: str, country: str = "us", ticker: str = None) -> dic
             display = result[:400] + ("..." if len(result) > 400 else "")
             print(f"          → {display}\n")
 
-            tool_results.append({
-                "type": "tool_result",
-                "tool_use_id": tc.id,
-                "content": result,
-            })
+            tool_results.append({"tool_use_id": tc.id, "content": result})
 
-        messages.append({"role": "user", "content": tool_results})
+        session.add_tool_results(tool_results)
 
     # ── Build manifest ───────────────────────────────────────────────────────
     all_files = [
@@ -402,17 +388,17 @@ def run_agent(company_name: str, country: str = "us", ticker: str = None) -> dic
     manifest = {
         "company": company_name,
         "country": country,
+        "provider": provider,
+        "model": client.model,
         "industry_classification": classification,
         "files_collected": [str(f.relative_to(market_dir)) for f in all_files],
         "file_count": len(all_files),
         "content_level": "market",
         "token_usage": {
-            "input_tokens": total_input_tokens,
-            "output_tokens": total_output_tokens,
-            "estimated_cost_usd": round(
-                total_input_tokens / 1_000_000 * 3.0
-                + total_output_tokens / 1_000_000 * 15.0,
-                4,
+            "input_tokens": session.total_input_tokens,
+            "output_tokens": session.total_output_tokens,
+            "estimated_cost_usd": client.cost_usd(
+                session.total_input_tokens, session.total_output_tokens
             ),
         },
     }
@@ -422,7 +408,7 @@ def run_agent(company_name: str, country: str = "us", ticker: str = None) -> dic
     print(f"\n{'=' * 60}")
     print(f"  Done! Output → market_agent/output/{market_dir.name}/")
     print(f"  Files saved : {len(all_files)}")
-    print(f"  Tokens used : {total_input_tokens:,} in / {total_output_tokens:,} out")
+    print(f"  Tokens used : {session.total_input_tokens:,} in / {session.total_output_tokens:,} out")
     print(f"  Est. cost   : ${manifest['token_usage']['estimated_cost_usd']:.4f}")
     print(f"{'=' * 60}\n")
 
@@ -440,6 +426,12 @@ if __name__ == "__main__":
     parser.add_argument("--company", required=True, help='Company name. E.g. "Tesco PLC"')
     parser.add_argument("--country", default="us", help="Country code: us, gb (default: us)")
     parser.add_argument("--ticker", default=None, help="Stock ticker (optional context)")
+    parser.add_argument(
+        "--provider",
+        default="claude",
+        choices=["claude", "gemini"],
+        help="LLM provider: 'claude' (default) or 'gemini' (free tier)",
+    )
     args = parser.parse_args()
 
-    run_agent(args.company, args.country, args.ticker)
+    run_agent(args.company, args.country, args.ticker, args.provider)

@@ -19,7 +19,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-import anthropic
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from llm_client import LLMClient
 from tools import (
     search_web,
     fetch_pdf,
@@ -295,12 +296,17 @@ def dispatch(tool_name: str, tool_input: dict, company_name: str) -> str:
 # Agent loop
 # ─────────────────────────────────────────────
 
-def run_agent(company_name: str, ticker: str = None, country: str = "us") -> dict:
-    api_key = os.getenv("ANTHROPIC_API_KEY")
-    if not api_key:
-        sys.exit("Error: ANTHROPIC_API_KEY not set. Copy .env.example to .env and add your key.")
+def run_agent(company_name: str, ticker: str = None, country: str = "us", provider: str = "claude") -> dict:
+    if provider == "gemini":
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            sys.exit("Error: GEMINI_API_KEY not set in .env")
+    else:
+        api_key = os.getenv("ANTHROPIC_API_KEY")
+        if not api_key:
+            sys.exit("Error: ANTHROPIC_API_KEY not set. Copy .env.example to .env and add your key.")
 
-    client = anthropic.Anthropic(api_key=api_key)
+    client = LLMClient(provider=provider, api_key=api_key)
 
     # Build the initial user message with all known context
     context_parts = [f"Company to research: {company_name}"]
@@ -310,65 +316,39 @@ def run_agent(company_name: str, ticker: str = None, country: str = "us") -> dic
     context_parts.append(_checklist_for(country))
     context_parts.append("\nBegin systematic research now.")
 
-    messages = [{"role": "user", "content": "\n".join(context_parts)}]
+    initial_message = "\n".join(context_parts)
 
     print(f"\n{'=' * 60}")
-    print(f"  Research Agent: {company_name}")
+    print(f"  Research Agent: {company_name}  [{provider} / {client.model}]")
     if ticker:
         print(f"  Ticker: {ticker.upper()}")
     print(f"{'=' * 60}\n")
 
-    total_input_tokens = 0
-    total_output_tokens = 0
     tool_call_count = 0
+    session = client.start_loop(SYSTEM_PROMPT, initial_message, TOOLS, max_tokens=1024)
 
     while True:
-        response = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=1024,  # Low — agent only needs short reasoning, not long output
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
-            messages=messages,
-        )
+        response = session.next_turn()
 
-        total_input_tokens += response.usage.input_tokens
-        total_output_tokens += response.usage.output_tokens
+        if response.text and response.text.strip():
+            print(f"[Agent] {response.text.strip()}\n")
 
-        tool_uses = []
-        for block in response.content:
-            if block.type == "text" and block.text.strip():
-                print(f"[Agent] {block.text.strip()}\n")
-            elif block.type == "tool_use":
-                tool_uses.append(block)
-
-        if response.stop_reason == "end_turn" or not tool_uses:
+        if response.stop_reason == "end_turn" or not response.tool_calls:
             break
 
-        # Append assistant turn
-        messages.append({"role": "assistant", "content": response.content})
-
-        # Execute all tool calls and collect results
         tool_results = []
-        for tc in tool_uses:
+        for tc in response.tool_calls:
             tool_call_count += 1
-            input_preview = json.dumps(tc.input)
-            print(f"[Tool {tool_call_count}] {tc.name} ← {input_preview}")
+            print(f"[Tool {tool_call_count}] {tc.name} ← {json.dumps(tc.input)}")
 
             result = dispatch(tc.name, tc.input, company_name)
 
-            # Truncate long results before sending back — LLM only needs confirmation
             display = result[:400] + ("..." if len(result) > 400 else "")
             print(f"          → {display}\n")
 
-            tool_results.append(
-                {
-                    "type": "tool_result",
-                    "tool_use_id": tc.id,
-                    "content": result,
-                }
-            )
+            tool_results.append({"tool_use_id": tc.id, "content": result})
 
-        messages.append({"role": "user", "content": tool_results})
+        session.add_tool_results(tool_results)
 
     # ── Build and save manifest ──────────────────────────────────────────────
     company_dir = _company_dir(company_name)
@@ -377,16 +357,16 @@ def run_agent(company_name: str, ticker: str = None, country: str = "us") -> dic
     manifest = {
         "company": company_name,
         "ticker": ticker,
+        "provider": provider,
+        "model": client.model,
         "files_collected": [str(f.relative_to(company_dir)) for f in all_files],
         "file_count": len(all_files),
         "token_usage": {
-            "input_tokens": total_input_tokens,
-            "output_tokens": total_output_tokens,
-            "total_tokens": total_input_tokens + total_output_tokens,
-            "estimated_cost_usd": round(
-                total_input_tokens / 1_000_000 * 3.0
-                + total_output_tokens / 1_000_000 * 15.0,
-                4,
+            "input_tokens": session.total_input_tokens,
+            "output_tokens": session.total_output_tokens,
+            "total_tokens": session.total_input_tokens + session.total_output_tokens,
+            "estimated_cost_usd": client.cost_usd(
+                session.total_input_tokens, session.total_output_tokens
             ),
         },
     }
@@ -397,7 +377,7 @@ def run_agent(company_name: str, ticker: str = None, country: str = "us") -> dic
     print(f"\n{'=' * 60}")
     print(f"  Done! Output → output/{company_dir.name}/")
     print(f"  Files saved : {len(all_files)}")
-    print(f"  Tokens used : {total_input_tokens:,} in / {total_output_tokens:,} out")
+    print(f"  Tokens used : {session.total_input_tokens:,} in / {session.total_output_tokens:,} out")
     print(f"  Est. cost   : ${manifest['token_usage']['estimated_cost_usd']:.4f}")
     print(f"{'=' * 60}\n")
 
@@ -423,6 +403,12 @@ if __name__ == "__main__":
         default="us",
         help="Primary jurisdiction for company registry lookup. E.g. gb, de, us (default: us)",
     )
+    parser.add_argument(
+        "--provider",
+        default="claude",
+        choices=["claude", "gemini"],
+        help="LLM provider: 'claude' (default) or 'gemini' (free tier)",
+    )
     args = parser.parse_args()
 
-    run_agent(args.company, args.ticker, args.country)
+    run_agent(args.company, args.ticker, args.country, args.provider)
